@@ -387,11 +387,10 @@ def section(title: str) -> None:
 
 
 def explain(text: str) -> None:
-    width = min(max(72, terminal_width() - 4), 110)
     for paragraph in text.split("\n"):
         paragraph = paragraph.strip()
         if paragraph:
-            print("\n".join(wrap_display(paragraph, min(width, terminal_width()))))
+            print(display_text(paragraph))
         else:
             print()
     print()
@@ -2011,10 +2010,7 @@ def print_model_availability(status: dict[str, Any], top: int) -> None:
     )
     for record in records:
         if record["note"] != "—":
-            for line in wrap_display(
-                f"{record['name']}: {record['note']}", terminal_width()
-            ):
-                print(line)
+            print(display_text(f"{record['name']}: {record['note']}"))
     if len(status["models"]) > len(records):
         print("More models reported; increase --top to see them.")
     if status["blocked_model"]:
@@ -2025,14 +2021,8 @@ def print_model_availability(status: dict[str, Any], top: int) -> None:
                 + ", ".join(status["alternatives"])
                 + ". No model has been switched by this tool."
             )
-        for line in wrap_display(text, terminal_width()):
-            print(line)
-    for line in wrap_display(
-        "OpenAI does not report an exact remaining message count for Astra.",
-        terminal_width(),
-    ):
-        print(line)
-    print()
+        print(display_text(text))
+    explain("OpenAI does not report an exact remaining message count for Astra.")
 
 
 def priority_online_fields(data: Any, limit: int) -> list[tuple[str, str]]:
@@ -2287,12 +2277,14 @@ def print_rate_limit_status_tables(
 
     status = interpret_usage_status(item)
     print_model_availability(status, top)
+    main_count = 1 if isinstance(data_obj.get("rate_limit"), dict) else 0
+    print_quota_tables(status["quotas"], top + main_count)
+
+
+def print_quota_tables(quotas: list[dict[str, Any]], top: int) -> None:
     window_rows: list[list[str]] = []
     quota_status_rows: list[list[str]] = []
-    # Keep the main quota and apply --top to additional quotas.
-    quotas = status["quotas"]
-    main_count = 1 if isinstance(data_obj.get("rate_limit"), dict) else 0
-    for quota in quotas[: top + main_count]:
+    for quota in quotas[:top]:
         limit = quota["rate_limit"]
         quota_status_rows.append(
             [
@@ -2333,7 +2325,7 @@ def print_rate_limit_status_tables(
         ["Quota", "Period", "Used", "Remaining", "Reset"],
         window_rows,
     )
-    if len(quotas) > top + main_count:
+    if len(quotas) > top:
         print("More quotas reported; increase --top to see them.")
 
 
@@ -2500,7 +2492,11 @@ def print_credit_events_tables(
 
 
 def print_profile_tables(
-    item: dict[str, Any], data_obj: dict[str, Any], top: int
+    item: dict[str, Any],
+    data_obj: dict[str, Any],
+    top: int,
+    *,
+    show_fields: bool = True,
 ) -> None:
     stats = data_obj.get("stats") if isinstance(data_obj.get("stats"), dict) else {}
     profile = (
@@ -2530,8 +2526,11 @@ def print_profile_tables(
             )
             else "—",
         ],
-        ["Profile fields present", ", ".join(list(profile.keys())[:8]) or "—"],
     ]
+    if show_fields:
+        rows.append(
+            ["Profile fields present", ", ".join(list(profile.keys())[:8]) or "—"]
+        )
     print_counter_table("Profile statistics", ["Metric", "Value"], rows)
 
     daily = (
@@ -2617,7 +2616,7 @@ def print_online_technical_details(data: dict[str, Any], top: int) -> None:
     print(colour("Technical details", "bold"))
     print("-" * 17)
     explain(
-        "These details are kept at the bottom for transparency. They show endpoint paths, response shapes, and a small filtered sample of raw usage-like fields; they are not the primary user-facing report."
+        "Technical details show endpoint paths, response shapes, and a small filtered sample of raw usage-like fields."
     )
     for name, item in data.get("endpoints", {}).items():
         print_technical_endpoint_details(name, item, top)
@@ -3471,15 +3470,189 @@ def after_report(action: Callable[[], None]) -> str:
         print("Please choose r, m, or q.")
 
 
+ONLINE_VIEWS = {
+    "1": "Model availability",
+    "2": "Main Codex limits",
+    "3": "Additional limits",
+    "4": "Daily usage",
+    "5": "Credits and credit events",
+    "6": "Profile statistics",
+    "7": "Technical details",
+}
+
+
+def print_online_snapshot_time(data: dict[str, Any] | None) -> None:
+    if data is None:
+        print("Select a view to load online data.")
+        return
+    print_kv("Queried at", display_text(data.get("retrieved_at_local", "—")))
+    failed = sum(
+        online_problem(item) is not None for item in data["endpoints"].values()
+    )
+    if failed:
+        print(
+            f"{failed} endpoint(s) unavailable in this snapshot; old values are not retained."
+        )
+
+
+def print_online_view(data: dict[str, Any], choice: str, top: int) -> None:
+    """Render one interactive view from a snapshot; never collect or prompt here."""
+    section(ONLINE_VIEWS[choice])
+    item = usage_status_item(data)
+    status = interpret_usage_status(item)
+    if choice == "1":
+        print_model_availability(status, top)
+    elif choice in {"2", "3"}:
+        if choice == "3":
+            explain(
+                "Additional limits are extra quotas, not remaining messages. Reserve models are separate from reported alternatives to a blocked model."
+            )
+        if status["problem"]:
+            explain(status["problem"])
+            return
+        obj = item["data"]
+        main_count = int(isinstance(obj.get("rate_limit"), dict))
+        if choice == "2":
+            print_kv("Plan", display_text(obj.get("plan_type") or "—"))
+            print_kv(
+                "Rate-limit reached type",
+                display_text(obj.get("rate_limit_reached_type") or "—"),
+            )
+            quotas = status["quotas"][:main_count]
+        else:
+            quotas = status["quotas"][main_count:]
+        if quotas:
+            print_quota_tables(quotas, top)
+        else:
+            explain("No quota data reported for this view.")
+    else:
+        endpoint = {
+            "4": "daily_token_usage_breakdown",
+            "5": "credit_usage_events",
+            "6": "profile",
+        }[choice]
+        if choice == "5":
+            if status["problem"]:
+                explain(status["problem"])
+            else:
+                credits = item["data"].get("credits")
+                credits = credits if isinstance(credits, dict) else {}
+                print_usage_table(
+                    "Credits",
+                    ["Metric", "Value"],
+                    [
+                        ["Credit balance", scalar_preview(credits.get("balance"))],
+                        ["Has credits", bool_text(credits.get("has_credits"))],
+                        ["Unlimited credits", bool_text(credits.get("unlimited"))],
+                        [
+                            "Overage limit reached",
+                            bool_text(credits.get("overage_limit_reached")),
+                        ],
+                    ],
+                )
+        endpoint_item = data.get("endpoints", {}).get(endpoint, {})
+        problem = online_problem(endpoint_item)
+        if problem:
+            explain(problem)
+        else:
+            explain(endpoint_explanation(endpoint))
+            obj = endpoint_item["data"]
+            if choice == "4":
+                totals = [
+                    row
+                    for row in interpreted_online_summary(data)
+                    if row[0].startswith("Daily breakdown ")
+                ]
+                if totals:
+                    print_usage_table("Latest daily total", ["Metric", "Value"], totals)
+                print_daily_breakdown_tables(endpoint_item, obj, top)
+            elif choice == "5":
+                print_credit_events_tables(endpoint_item, obj, top)
+            else:
+                print_profile_tables(endpoint_item, obj, top, show_fields=False)
+
+
+def menu_online_usage(top: int) -> str:
+    """Own the interactive snapshot; replacing it also replaces failed endpoints."""
+    data: dict[str, Any] | None = None
+    view: str | None = None
+    endpoint: str | None = None
+    while True:
+        menu_clear()
+        print_online_snapshot_time(data)
+        if view is None:
+            menu_box(
+                "Online usage, models and profile",
+                [
+                    *(f"{key}) {title}" for key, title in ONLINE_VIEWS.items()),
+                    "r) Refresh all online data",
+                    "m) Main menu",
+                    "q) Quit",
+                ],
+            )
+            explain("Additional limits are extra quotas, not remaining messages.")
+            choice = menu_read_choice()
+        elif view == "7" and endpoint is None:
+            menu_box(
+                "Technical details – select an endpoint",
+                [
+                    *(
+                        f"{i}) {endpoint_label(name)}"
+                        for i, name in enumerate(ONLINE_ENDPOINTS, 1)
+                    ),
+                    "b) Online menu",
+                    "m) Main menu",
+                    "r) Refresh all online data",
+                    "q) Quit",
+                ],
+            )
+            choice = menu_read_choice()
+        else:
+            if view == "7":
+                print_technical_endpoint_details(
+                    endpoint, data["endpoints"].get(endpoint, {}), top
+                )
+            else:
+                print_online_view(data, view, top)
+            choice = menu_read_choice(
+                "\n[b] Back  [m] Main menu  [r] Refresh all online data  [q] Quit: "
+            )
+        if choice in {"q", "quit", "exit"}:
+            return "quit"
+        if choice in {"m", "menu"}:
+            return "menu"
+        if choice in {"b", "back", ""}:
+            if endpoint is not None:
+                endpoint = None
+            else:
+                view = None
+            continue
+        if choice in {"r", "refresh"}:
+            print("Refreshing all online data…")
+            data = collect_online_usage(allow_missing_auth=True)
+            continue
+        if view is None and choice in ONLINE_VIEWS:
+            view = choice
+        elif (
+            view == "7"
+            and endpoint is None
+            and choice in {str(i) for i in range(1, len(ONLINE_ENDPOINTS) + 1)}
+        ):
+            endpoint = list(ONLINE_ENDPOINTS)[int(choice) - 1]
+        else:
+            print("Please choose one of the listed options.")
+            continue
+        if data is None:
+            print("Querying online data…")
+            data = collect_online_usage(allow_missing_auth=True)
+
+
 def menu_show_settings_help(top: int, days: int, warn_days: int) -> None:
     menu_clear()
     section("Display Settings")
-    print("These settings only affect how much information the menu shows during this")
-    print(
-        "run. They do not change Codex, your account, your Codex home directory,"
-        " or any server setting."
+    explain(
+        "These settings only affect how much information the menu shows during this run. They do not change Codex, your account, your Codex home directory, or any server setting."
     )
-    print()
     print_kv("Current top", top)
     print("  top controls ranked-table length. Examples:")
     print("    • Top sessions by total tokens")
@@ -3491,18 +3664,13 @@ def menu_show_settings_help(top: int, days: int, warn_days: int) -> None:
     print("  In online reports this also limits Technical details field samples.")
     print()
     print_kv("Current days", days)
-    print("  days controls how many recent calendar days appear in local daily-usage")
-    print("  tables. It does not delete or ignore older data; it only limits display.")
-    print()
+    explain(
+        "  days controls how many recent calendar days appear in local daily-usage tables. It does not delete or ignore older data; it only limits display."
+    )
     print_kv("Current warn_days", warn_days)
-    print(
-        "  warn_days controls reset-credit expiry warnings. If a reset expires within"
+    explain(
+        "  warn_days controls reset-credit expiry warnings. If a reset expires within this many days, the reset report shows a warning. Use 0 to disable these soon-expiry warnings. Expired credits still show their status if returned."
     )
-    print("  this many days, the reset report shows a warning. Use 0 to disable these")
-    print(
-        "  soon-expiry warnings. Expired credits still show their status if returned."
-    )
-    print()
     print("Press Enter at a prompt to keep the current value.")
 
 
@@ -3598,20 +3766,7 @@ def cmd_menu(args: argparse.Namespace) -> None:
             if after_report(action) == "quit":
                 return
         elif choice in {"4", "o", "online", "online-usage"}:
-
-            def action() -> None:
-                cmd_online_usage(
-                    argparse.Namespace(
-                        json=False,
-                        top=top,
-                        colour=getattr(args, "colour", None),
-                        allow_missing_auth=True,
-                    )
-                )
-
-            menu_clear()
-            action()
-            if after_report(action) == "quit":
+            if menu_online_usage(top) == "quit":
                 return
         elif choice in {"5", "api", "api-usage", "admin"}:
 

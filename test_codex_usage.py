@@ -253,11 +253,22 @@ class ModelDisplayTests(unittest.TestCase):
                 self.assertNotIn("\x1b", text)
                 self.assertNotIn("\r", text)
                 self.assertNotIn("\x07", text)
+                # Prose now wraps in the terminal; structured records still fit.
+                table = render(
+                    usage.print_usage_table,
+                    "Models",
+                    ["Model", "Status"],
+                    [[name, "Unavailable"] for name in data["model_usage"]],
+                    width=width,
+                )
                 self.assertTrue(
                     all(
-                        usage.display_width(line) <= width for line in text.splitlines()
+                        usage.display_width(line) <= width
+                        for line in table.splitlines()
                     )
                 )
+                self.assertEqual(table.replace("\n", "").count("模型"), 80)
+                self.assertNotIn("\x1b", table)
                 self.assertIn("模型", text)
                 box = render(
                     usage.print_quick_summary,
@@ -476,7 +487,7 @@ class CollectionAndErrorTests(unittest.TestCase):
             patch.object(usage, "AUTH_PATH", Path(directory) / "auth.json"),
             patch.object(usage, "CODEX_HOME", Path(directory)),
             patch.object(usage, "menu_clear"),
-            patch("builtins.input", side_effect=["4", "r", "m", "1", "m", "q"]),
+            patch("builtins.input", side_effect=["4", "1", "r", "m", "1", "m", "q"]),
             patch.object(sys.stdin, "isatty", return_value=True),
             redirect_stdout(output),
         ):
@@ -486,7 +497,7 @@ class CollectionAndErrorTests(unittest.TestCase):
 
     def test_menu_can_refresh_open_online_and_reach_local_without_auth(self):
         # Input and network/auth boundaries are replaced; the real menu and online renderer run.
-        choices = ["4", "r", "m", "8", "3", "m", "q"]
+        choices = ["4", "1", "r", "b", "m", "8", "3", "m", "q"]
         output = io.StringIO()
         with (
             patch.object(
@@ -513,6 +524,281 @@ class CollectionAndErrorTests(unittest.TestCase):
         self.assertIn("Bye.", text)
         local.assert_called_once()
         fetch.assert_not_called()
+
+
+class OnlineMenuTests(unittest.TestCase):
+    def setUp(self):
+        usage.set_colour_mode("never")
+
+    def run_menu(self, choices, snapshots=None, width=100):
+        output = io.StringIO()
+        with (
+            redirect_stdout(output),
+            patch.object(usage, "terminal_width", return_value=width),
+            patch.object(usage, "menu_clear", side_effect=lambda: print("\f")),
+            patch("builtins.input", side_effect=choices),
+            patch.object(
+                usage, "collect_online_usage", side_effect=snapshots or [report()]
+            ) as collect,
+        ):
+            result = usage.menu_online_usage(5)
+        return result, output.getvalue().split("\f"), collect
+
+    def test_entry_shows_only_menu_and_does_not_collect(self):
+        result, screens, collect = self.run_menu(["m"])
+        self.assertEqual(result, "menu")
+        text = "".join(screens)
+        self.assertIn("3) Additional limits", text)
+        self.assertIn("extra quotas, not remaining messages", text)
+        self.assertIn("Select a view to load online data.", text)
+        for detail in [
+            "test-plan",
+            "Rate-limit windows",
+            "Filtered raw fields",
+            "/wham/usage",
+        ]:
+            self.assertNotIn(detail, text)
+        collect.assert_not_called()
+
+    def test_view_switches_share_snapshot_and_back_navigation(self):
+        result, screens, collect = self.run_menu(["1", "b", "2", "b", "3", "b", "m"])
+        self.assertEqual(result, "menu")
+        collect.assert_called_once_with(allow_missing_auth=True)
+        self.assertIn("GPT-6 Astra", screens[2])
+        self.assertNotIn("Rate-limit windows", screens[2])
+        self.assertIn("Main Codex limits", screens[4])
+        self.assertIn("test-plan", screens[4])
+        self.assertNotIn("gpt-reserve", screens[4])
+        self.assertIn("gpt-reserve", screens[6])
+        self.assertNotIn("test-plan", screens[6])
+        for index in [2, 4, 6]:
+            self.assertIn("2026-09-12 12:00:00", screens[index])
+            self.assertNotIn("Filtered raw fields", screens[index])
+
+    def test_refresh_replaces_success_on_failure_and_can_recover(self):
+        failed = report(error={"status": 429})
+        failed["retrieved_at_local"] = "2026-09-12 12:01:00"
+        recovered = report()
+        recovered["retrieved_at_local"] = "2026-09-12 12:02:00"
+        _, screens, collect = self.run_menu(
+            ["1", "r", "b", "3", "r", "m"], [report(), failed, recovered]
+        )
+        self.assertEqual(collect.call_count, 3)
+        self.assertIn("Available", screens[2])
+        self.assertIn("Status unavailable", screens[3])
+        self.assertIn("2026-09-12 12:01:00", screens[3])
+        self.assertNotIn("Available", screens[3])
+        self.assertNotIn("gpt-reserve", screens[5])
+        self.assertIn("temporarily limited", screens[5])
+        self.assertIn("gpt-reserve", screens[6])
+        self.assertIn("2026-09-12 12:02:00", screens[6])
+
+    def test_refresh_from_menu_does_not_open_a_report(self):
+        _, screens, collect = self.run_menu(["r", "m"])
+        collect.assert_called_once()
+        self.assertIn("Queried at", screens[2])
+        self.assertNotIn("test-plan", screens[2])
+
+    def test_technical_details_select_one_endpoint_and_return(self):
+        data = report()
+        data["endpoints"]["profile"] = {
+            "ok": True,
+            "path": "/synthetic-profile",
+            "data": {"stats": {"lifetime_tokens": 123}},
+        }
+        _, screens, collect = self.run_menu(["7", "1", "b", "b", "m"], [data])
+        collect.assert_called_once()
+        self.assertIn("select an endpoint", screens[2])
+        self.assertNotIn("Filtered raw fields", screens[2])
+        self.assertIn("Filtered raw fields", screens[3])
+        self.assertIn("/wham/usage", screens[3])
+        self.assertNotIn("/synthetic-profile", screens[3])
+        self.assertIn("select an endpoint", screens[4])
+        self.assertIn("1) Model availability", screens[5])
+
+    def test_quit_eof_and_invalid_choices_do_not_fetch(self):
+        for choices in [["q"], ["invalid", "m"], [EOFError()]]:
+            with self.subTest(choices=choices):
+                result, _, collect = self.run_menu(choices)
+                self.assertIn(result, {"menu", "quit"})
+                collect.assert_not_called()
+
+    def test_each_view_uses_only_its_data_and_keeps_partial_success(self):
+        data = report(error={"status": 503})
+        data["endpoints"].update(
+            {
+                "profile": {"ok": True, "data": {"stats": {"lifetime_tokens": 12345}}},
+                "daily_token_usage_breakdown": {
+                    "ok": True,
+                    "data": {
+                        "data": [
+                            {
+                                "date": "2099-01-01",
+                                "models": [
+                                    {"model": "synthetic-daily-model", "credits": 7}
+                                ],
+                            }
+                        ]
+                    },
+                },
+                "credit_usage_events": {
+                    "ok": True,
+                    "data": {
+                        "data": [{"type": "synthetic-credit-event", "credits": 9}]
+                    },
+                },
+            }
+        )
+        for view, present, absent in [
+            ("4", "synthetic-daily-model", "synthetic-credit-event"),
+            ("5", "synthetic-credit-event", "2099-01-01"),
+            ("6", "12,345", "synthetic-credit-event"),
+        ]:
+            with self.subTest(view=view):
+                text = render(usage.print_online_view, data, view, 5)
+                self.assertIn(present, text)
+                self.assertNotIn(absent, text)
+                self.assertNotIn("Filtered raw fields", text)
+        for view in ["1", "2", "3"]:
+            self.assertIn("unavailable", render(usage.print_online_view, data, view, 5))
+
+    def test_credits_are_separate_from_main_quota(self):
+        obj = payload()
+        obj["credits"] = {"balance": 123, "has_credits": True}
+        data = report(obj)
+        credits = render(usage.print_online_view, data, "5", 5)
+        self.assertIn("Credit balance", credits)
+        self.assertIn("123", credits)
+        self.assertNotIn("Rate-limit windows", credits)
+        self.assertNotIn(
+            "Credit balance", render(usage.print_online_view, data, "2", 5)
+        )
+
+    def test_daily_total_from_overview_remains_accessible(self):
+        data = report()
+        data["endpoints"]["daily_token_usage_breakdown"] = {
+            "ok": True,
+            "data": {"data": [{"date": "2099-01-01", "total": 4321}]},
+        }
+        text = render(usage.print_online_view, data, "4", 5)
+        self.assertIn("4321", text)
+        self.assertIn("2099-01-01", text)
+
+    def test_profile_field_names_stay_out_of_interactive_statistics(self):
+        data = report()
+        data["endpoints"]["profile"] = {
+            "ok": True,
+            "data": {"profile": {"synthetic_field": None}, "stats": {}},
+        }
+        self.assertNotIn(
+            "synthetic_field", render(usage.print_online_view, data, "6", 5)
+        )
+        self.assertIn("synthetic_field", render(usage.print_online_usage, data))
+
+    def test_real_collector_only_fetches_on_selection_and_refresh(self):
+        with (
+            patch.object(usage, "load_auth", return_value=("synthetic", "synthetic")),
+            patch.object(
+                usage, "fetch_json", return_value={"ok": True, "data": payload()}
+            ) as fetch,
+            patch.object(usage, "menu_clear"),
+            patch(
+                "builtins.input", side_effect=["1", "b", "3", "b", "7", "1", "r", "m"]
+            ),
+        ):
+            render(usage.menu_online_usage, 5)
+        self.assertEqual(fetch.call_count, 2 * len(usage.ONLINE_ENDPOINTS))
+        self.assertEqual(
+            [call.args[0] for call in fetch.call_args_list],
+            list(usage.ONLINE_ENDPOINTS.values()) * 2,
+        )
+
+    def test_main_menu_online_aliases_open_submenu(self):
+        for alias in ["4", "o", "online", "online-usage"]:
+            with (
+                self.subTest(alias=alias),
+                patch.object(
+                    usage,
+                    "collect_quick_summary",
+                    return_value={"online_usage": report()},
+                ),
+                patch.object(usage, "menu_clear"),
+                patch.object(
+                    usage, "menu_online_usage", return_value="menu"
+                ) as submenu,
+                patch.object(usage, "cmd_online_usage") as full,
+                patch("builtins.input", side_effect=[alias, "q"]),
+            ):
+                text = render(usage.main, ["menu", "--no-colour"])
+                submenu.assert_called_once_with(10)
+                full.assert_not_called()
+                for option in range(1, 9):
+                    self.assertIn(f"{option})", text)
+
+
+class ProseAndCliTests(unittest.TestCase):
+    def setUp(self):
+        usage.set_colour_mode("never")
+
+    def test_prose_uses_native_wrap_and_preserves_paragraphs_and_lists(self):
+        paragraph = "A long explanatory paragraph with normal prose. " * 5
+        source = (
+            paragraph
+            + "\n\n• First item\n• Second item\nLast\x1b[2J\x1b]0;bad\x07\rline"
+        )
+        for width in [40, 80, 160]:
+            with self.subTest(width=width):
+                text = render(usage.explain, source, width=width)
+                self.assertEqual(
+                    text,
+                    paragraph.strip()
+                    + "\n\n• First item\n• Second item\nLast line\n\n",
+                )
+                self.assertNotIn("\x1b", text)
+
+    def test_online_intro_and_settings_are_not_hard_wrapped(self):
+        for width in [40, 80, 160]:
+            text = render(usage.print_online_usage, report(), width=width)
+            self.assertIn(
+                "rate-limit windows, credits, and profile statistics. It uses", text
+            )
+            self.assertNotIn("kept at the bottom", text)
+            with patch.object(usage, "menu_clear"):
+                settings = render(usage.menu_show_settings_help, 10, 30, 7, width=width)
+            self.assertIn("during this run. They do not change", settings)
+            self.assertNotIn("\x1b", text + settings)
+
+    def test_cli_and_exports_never_enter_interactive_navigation(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(usage, "collect_online_usage", return_value=report()),
+            patch.object(
+                usage,
+                "menu_online_usage",
+                side_effect=AssertionError("Unexpected menu"),
+            ),
+            patch("builtins.input", side_effect=AssertionError("Unexpected prompt")),
+        ):
+            text = render(usage.main, ["online-usage", "--no-colour"])
+            self.assertIn("Rate-limit windows", text)
+            self.assertIn("Filtered raw fields", text)
+            self.assertNotIn("Choose an option", text)
+            raw = json.loads(render(usage.main, ["online-usage", "--json"]))
+            self.assertEqual(raw, report())
+            for fmt in ["txt", "json", "csv"]:
+                destination = Path(directory) / f"synthetic.{fmt}"
+                with patch.object(usage, "export_path", return_value=destination):
+                    path = usage.export_report("online-usage", fmt, 30, 30, 7)
+                exported = path.read_text()
+                self.assertNotIn("Choose an option", exported)
+                self.assertNotIn("[b] Back", exported)
+                if fmt == "json":
+                    self.assertEqual(json.loads(exported), report())
+                elif fmt == "txt":
+                    self.assertIn("Filtered raw fields", exported)
+                    self.assertNotIn("\x1b", exported)
+                else:
+                    self.assertIn("online_field", exported)
 
 
 if __name__ == "__main__":

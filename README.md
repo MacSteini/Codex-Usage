@@ -102,9 +102,28 @@ The menu starts with a quick summary, then offers the report choices and setting
 q) Quit
 ```
 
-Reports are written for normal reading first. Each major section starts with a short explanation, then shows the main values in labelled tables. Endpoint paths, response shapes and filtered raw fields are collected under `Technical details` near the bottom, so they are available when you need to verify where a value came from without dominating the main report.
+Option 4 opens an online submenu without printing reports or making another network request:
 
-The quick summary always includes GPT-6 Astra, the number of additional limits when reported, and the last check time. It is a saved snapshot, not a continuously updated status. Choose option 8 to refresh it; an unsuccessful refresh shows unavailable status instead of retaining old success values. Option 4 shows model availability, individual quota windows and profile details. It remains selectable without an Astra status or a valid Codex login, and local reports remain accessible.
+```text
+1) Model availability
+2) Main Codex limits
+3) Additional limits
+4) Daily usage
+5) Credits and credit events
+6) Profile statistics
+7) Technical details
+r) Refresh all online data
+m) Main menu
+q) Quit
+```
+
+Additional limits are extra quotas, not remaining messages. Choose a view to see its report. Technical details require a further endpoint selection, so only one endpoint’s metadata and filtered raw fields appear at a time. The existing `top` setting bounds model, additional-quota, daily, event and technical-field rows; use a smaller value in Settings for shorter reports.
+
+The first view selection fetches one shared snapshot for the online submenu. Switching views or returning with `b` or Enter reuses that snapshot without network calls. Choose `r` to refresh all online data; the selected view stays open. Each screen shows the query time and flags unavailable endpoints. A failed refresh replaces old values with unavailable status; successful endpoints in that same refresh remain readable. Choose `m` to return directly to the main menu or `q` to quit. Leaving the online submenu discards its snapshot; reopening it starts with no data fetched.
+
+The main menu’s quick summary always includes GPT-6 Astra, the number of additional limits when reported, and the last check time. This is a separate saved snapshot. Choose option 8 to refresh it; an unsuccessful refresh shows unavailable status instead of retaining old success values. The online submenu remains selectable without an Astra status or a valid Codex login, and local reports remain accessible.
+
+Explanatory prose uses the terminal’s natural wrapping width. Paragraphs, lists and table formatting retain their line breaks. Direct `online-usage`, `all` and TXT exports still contain the complete report, including Technical details, without interactive prompts. JSON and CSV keep their existing structure.
 
 ### Model Availability And Quotas
 

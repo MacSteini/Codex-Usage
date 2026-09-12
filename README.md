@@ -458,7 +458,7 @@ pyflakes ./codex_usage.py
 python3 codex_usage.py --help
 ```
 
-The standard-library tests use synthetic account responses and temporary authentication fixtures. They make no live API requests and do not read your Codex account or local session data. A passing synthetic unavailable-state test verifies this tool’s handling, not an undocumented backend guarantee.
+The standard-library tests use synthetic account responses and temporary authentication fixtures. They make no live API requests and do not read your Codex account or local session data. A passing synthetic unavailable-state test verifies this tool’s handling, not an undocumented backend guarantee. Use a repository checkout to run the tests; release archives exclude `test_codex_usage.py`.
 
 Do not include access tokens, `<Codex home>/auth.json`, exported reports, raw backend responses, local transcripts, private prompts, private paths or account data in issues, commits, fixtures or screenshots.
 

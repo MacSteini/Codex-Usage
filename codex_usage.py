@@ -108,6 +108,14 @@ ANSI = {
     "reset": "\033[0m",
 }
 COLOR_ENABLED = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+ASTRA_MODEL = "gpt-6-astra"
+AUTH_HELP = (
+    "Sign in to Codex, then refresh this report. Local reports remain available."
+)
+
+
+class CodexAuthError(Exception):
+    """An expected local login problem that an interactive report can recover from."""
 
 
 def die(message: str, exit_code: int = 1) -> None:
@@ -241,7 +249,7 @@ def fmt_dt(value: str | None) -> tuple[str, str, str, float | None]:
 def fmt_duration_seconds(value: Any) -> str:
     try:
         seconds = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return "—"
     if seconds < 0:
         return "expired"
@@ -383,34 +391,32 @@ def explain(text: str) -> None:
     for paragraph in text.split("\n"):
         paragraph = paragraph.strip()
         if paragraph:
-            print(textwrap.fill(paragraph, width=width))
+            print("\n".join(wrap_display(paragraph, min(width, terminal_width()))))
         else:
             print()
     print()
 
 
 def load_auth() -> tuple[str, str]:
-    if not AUTH_PATH.exists():
-        die(f"Codex auth file not found: {AUTH_PATH}")
-
     try:
         auth = json.loads(AUTH_PATH.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        die(f"Could not parse {AUTH_PATH} as JSON: {exc}")
-    except OSError as exc:
-        die(f"Could not read {AUTH_PATH}: {exc}")
+    except FileNotFoundError:
+        raise CodexAuthError(AUTH_HELP) from None
+    except (json.JSONDecodeError, UnicodeError, OSError):
+        raise CodexAuthError(
+            "The Codex login file could not be read. " + AUTH_HELP
+        ) from None
 
-    tokens = auth.get("tokens")
+    tokens = auth.get("tokens") if isinstance(auth, dict) else None
     if not isinstance(tokens, dict):
-        die(f"Unexpected format in {AUTH_PATH}: field 'tokens' is missing.")
+        raise CodexAuthError(
+            "The Codex login file has an unsupported format. " + AUTH_HELP
+        )
 
     access_token = tokens.get("access_token")
     account_id = tokens.get("account_id")
-    if not access_token or not account_id:
-        die(
-            "Unexpected format in auth.json: 'tokens.access_token' or "
-            "'tokens.account_id' is missing. Are you signed in to Codex CLI/Desktop?"
-        )
+    if not all(isinstance(v, str) and v.strip() for v in (access_token, account_id)):
+        raise CodexAuthError("The Codex login is incomplete. " + AUTH_HELP)
 
     return access_token, account_id
 
@@ -555,8 +561,17 @@ def redact_admin(value: Any, key: str | None = None) -> Any:
     return value
 
 
-def collect_resets() -> dict[str, Any]:
-    access_token, account_id = load_auth()
+def collect_resets(allow_missing_auth: bool = False) -> dict[str, Any]:
+    try:
+        access_token, account_id = load_auth()
+    except CodexAuthError as exc:
+        if not allow_missing_auth:
+            raise
+        return {
+            "retrieved_at_local": local_now_text(),
+            "ok": False,
+            "error": {"kind": "auth", "message": str(exc)},
+        }
     response = fetch_json("/wham/rate-limit-reset-credits", access_token, account_id)
     if not response.get("ok"):
         return {"retrieved_at_local": local_now_text(), "ok": False, "error": response}
@@ -628,6 +643,10 @@ def print_resets(reset_data: dict[str, Any], warn_days: int = 7) -> None:
                 ["Status", colour("error", "red")],
             ],
         )
+        explain(
+            online_problem(reset_data) or "Reset credit data is currently unavailable."
+        )
+        print("Technical details")
         print(json.dumps(reset_data.get("error"), indent=2, ensure_ascii=False))
         return
     overview_rows = [
@@ -690,7 +709,7 @@ def print_resets(reset_data: dict[str, Any], warn_days: int = 7) -> None:
 
 def cmd_resets(args: argparse.Namespace) -> None:
     set_colour_mode(getattr(args, "colour", None))
-    data = collect_resets()
+    data = collect_resets(allow_missing_auth=getattr(args, "allow_missing_auth", False))
     if args.json:
         print_json(data)
     else:
@@ -1727,14 +1746,27 @@ def cmd_inspect_log(args: argparse.Namespace) -> None:
         print_log_inspection(data)
 
 
-def collect_online_usage() -> dict[str, Any]:
-    access_token, account_id = load_auth()
+def collect_online_usage(allow_missing_auth: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {
         "retrieved_at_local": local_now_text(),
         "network_calls_made": 0,
         "endpoints": {},
         "privacy_note": "Responses are redacted before display/export. Only read-only GET endpoints are used.",
     }
+    try:
+        access_token, account_id = load_auth()
+    except CodexAuthError as exc:
+        if not allow_missing_auth:
+            raise
+        out["endpoints"] = {
+            name: {
+                "path": path,
+                "ok": False,
+                "error": {"kind": "auth", "message": str(exc)},
+            }
+            for name, path in ONLINE_ENDPOINTS.items()
+        }
+        return out
     for name, path in ONLINE_ENDPOINTS.items():
         response = fetch_json(path, access_token, account_id)
         out["network_calls_made"] += 1
@@ -1752,6 +1784,277 @@ def collect_online_usage() -> dict[str, Any]:
                 "error": redact(response),
             }
     return out
+
+
+def display_text(value: Any) -> str:
+    """Keep server text inert in terminals, including OSC and non-colour CSI."""
+    text = str(value)
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    return "".join(" " if unicodedata.category(c).startswith("C") else c for c in text)
+
+
+def wrap_display(text: str, width: int) -> list[str]:
+    """Wrap terminal columns without discarding long identifiers or status text."""
+    width = max(1, width)
+    lines: list[str] = []
+    line = ""
+    for word in display_text(text).split():
+        if line and display_width(line + " " + word) <= width:
+            line += " " + word
+            continue
+        if line:
+            lines.append(line)
+            line = ""
+        for char in word:
+            if line and display_width(line + char) > width:
+                lines.append(line)
+                line = ""
+            line += char
+    return lines + ([line] if line else [])
+
+
+def print_usage_table(title: str, headers: list[str], rows: list[list[str]]) -> None:
+    """Use full-value vertical records when a table would truncate its contents."""
+    clean = [[display_text(cell) for cell in row] for row in rows]
+    widths = [
+        max([display_width(h), *(display_width(r[i]) for r in clean)])
+        for i, h in enumerate(headers)
+    ]
+    width = max(12, terminal_width())
+    if width >= 80 and sum(widths) + 3 * len(headers) + 1 <= min(width, 180):
+        print_counter_table(title, headers, clean)
+        return
+    for line in wrap_display(title, width):
+        print(colour(line, "bold"))
+    print("-" * min(display_width(title), width))
+    if not clean:
+        print("No data reported.")
+    for row in clean:
+        for key, value in zip(headers, row):
+            for line in wrap_display(f"{key}: {value}", width):
+                print(line)
+        print()
+
+
+def finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except (OverflowError, ValueError):
+        return None
+
+
+def reported_window(window: Any, fallback: str) -> dict[str, str]:
+    data = window if isinstance(window, dict) else {}
+    seconds = finite_number(data.get("limit_window_seconds"))
+    period = (
+        fmt_duration_seconds(seconds)
+        if seconds is not None and seconds > 0
+        else fallback
+    )
+    used = finite_number(data.get("used_percent"))
+    valid_used = used is not None and 0 <= used <= 100
+    after = finite_number(data.get("reset_after_seconds"))
+    at = finite_number(data.get("reset_at"))
+    return {
+        "period": period,
+        "used": f"{used:g}%" if valid_used else "—",
+        "remaining": f"{100 - used:g}%" if valid_used else "—",
+        "resets_in": fmt_duration_seconds(after) if after is not None else "—",
+        "resets_at": fmt_epoch_local(at) if at is not None else "—",
+    }
+
+
+def online_problem(item: Any) -> str | None:
+    if not isinstance(item, dict):
+        return "Usage data is currently unavailable. Refresh this report later."
+    if item.get("ok") is True and isinstance(item.get("data"), dict):
+        return None
+    error = item.get("error")
+    error = error if isinstance(error, dict) else {}
+    if error.get("kind") == "auth":
+        return AUTH_HELP
+    status = item.get("status") or error.get("status")
+    if status == 401:
+        return "The Codex sign-in could not be verified. Sign in again, then refresh this report."
+    if status == 403:
+        return "Access to usage data was denied. This does not establish whether you have Astra access. Check your Codex account and refresh."
+    if status == 429:
+        return "Usage status requests are temporarily limited. Refresh later; this does not mean your Astra allowance is exhausted."
+    return "Usage data is currently unavailable. Check your connection and refresh this report later."
+
+
+def usage_status_item(online: Any) -> dict[str, Any]:
+    item = get_nested(online, "endpoints", "rate_limit_status")
+    return item if isinstance(item, dict) else {}
+
+
+def interpret_usage_status(item: Any) -> dict[str, Any]:
+    """Interpret one REST snapshot, without changing raw export data or guessing access."""
+    problem = online_problem(item)
+    data = item["data"] if problem is None else {}
+    raw_models = data.get("model_usage")
+    models = raw_models if isinstance(raw_models, dict) else {}
+    additional = data.get("additional_rate_limits")
+    additional = (
+        [v for v in additional if isinstance(v, dict)]
+        if isinstance(additional, list)
+        else []
+    )
+    upsell = data.get("rate_limit_upsell")
+    upsell = upsell if isinstance(upsell, dict) else {}
+    blocked = upsell.get("blocked_model_slug")
+    blocked = blocked if isinstance(blocked, str) and blocked.strip() else None
+    fallback = upsell.get("fallback_model_slugs")
+    alternatives = (
+        list(
+            dict.fromkeys(
+                v for v in fallback if isinstance(v, str) and v.strip() and v != blocked
+            )
+        )
+        if isinstance(fallback, list)
+        else []
+    )
+    identifiers = [
+        ASTRA_MODEL,
+        *sorted(k for k in models if isinstance(k, str) and k != ASTRA_MODEL),
+    ]
+    if blocked and blocked not in identifiers:
+        identifiers.append(blocked)
+    records = []
+    for model in identifiers:
+        name = "GPT-6 Astra" if model == ASTRA_MODEL else display_text(model)
+        entry = models.get(model)
+        available = entry.get("available") if isinstance(entry, dict) else None
+        status = "Status unavailable"
+        note = (
+            problem
+            or f"OpenAI did not provide an {'Astra' if model == ASTRA_MODEL else name} availability status for this account. This does not confirm whether you have access."
+        )
+        malformed = (
+            (raw_models is not None and not isinstance(raw_models, dict))
+            or (entry is not None and not isinstance(entry, dict))
+            or (
+                isinstance(entry, dict)
+                and available is not None
+                and not isinstance(available, bool)
+            )
+        )
+        if not problem and malformed:
+            note = f"The {'Astra' if model == ASTRA_MODEL else name} status could not be read from the response. Other usage data is still shown where available."
+        if available is True:
+            status, note = "Available", "—"
+        elif available is False:
+            status = "Unavailable"
+            note = f"OpenAI reports that {name} is currently unavailable for this account. Check model availability in Codex and refresh this report."
+        # Only exact model identifiers bind a quota block to availability.
+        quota_blocked = any(
+            q.get("limit_name") == model
+            and (
+                get_nested(q, "rate_limit", "allowed") is False
+                or get_nested(q, "rate_limit", "limit_reached") is True
+            )
+            for q in additional
+        )
+        if blocked == model or quota_blocked:
+            if available is True:
+                status = "Status unclear"
+                note = "OpenAI returned conflicting availability and blocked-model signals. Refresh this report."
+            else:
+                status = "Unavailable"
+                note = "OpenAI reports that this model is currently blocked. Check model availability in Codex and refresh this report."
+        records.append({"model": model, "name": name, "status": status, "note": note})
+    quotas = []
+    main_limit = data.get("rate_limit")
+    if isinstance(main_limit, dict):
+        quotas.append(
+            {"name": "Codex", "rate_limit": main_limit, "normal_model_slug": None}
+        )
+    for i, entry in enumerate(additional, 1):
+        name = next(
+            (
+                v
+                for v in (entry.get("limit_name"), entry.get("metered_feature"))
+                if isinstance(v, str) and v.strip()
+            ),
+            f"Additional limit {i}",
+        )
+        quotas.append(
+            {
+                "name": display_text(name),
+                "rate_limit": entry.get("rate_limit")
+                if isinstance(entry.get("rate_limit"), dict)
+                else {},
+                "normal_model_slug": entry.get("normal_model_slug")
+                if isinstance(entry.get("normal_model_slug"), str)
+                else None,
+            }
+        )
+    return {
+        "models": records,
+        "quotas": quotas,
+        "additional_count": len(additional),
+        "blocked_model": blocked,
+        "alternatives": alternatives,
+        "problem": problem,
+    }
+
+
+def print_model_availability(status: dict[str, Any], top: int) -> None:
+    records = status["models"][: max(1, top)]
+    print_usage_table(
+        "Model availability",
+        ["Model", "Status"],
+        [[r["name"], r["status"]] for r in records],
+    )
+    for record in records:
+        if record["note"] != "—":
+            for line in wrap_display(
+                f"{record['name']}: {record['note']}", terminal_width()
+            ):
+                print(line)
+    if len(status["models"]) > len(records):
+        print("More models reported; increase --top to see them.")
+    if status["blocked_model"]:
+        text = f"Reported blocked model: {status['blocked_model']}."
+        if status["alternatives"]:
+            text += (
+                " Reported alternative models: "
+                + ", ".join(status["alternatives"])
+                + ". No model has been switched by this tool."
+            )
+        for line in wrap_display(text, terminal_width()):
+            print(line)
+    for line in wrap_display(
+        "OpenAI does not report an exact remaining message count for Astra.",
+        terminal_width(),
+    ):
+        print(line)
+    print()
+
+
+def priority_online_fields(data: Any, limit: int) -> list[tuple[str, str]]:
+    """Keep the existing CSV field shape while putting model signals first."""
+    if not isinstance(data, dict):
+        return flatten_interesting(data, limit=limit)
+    rows: list[tuple[str, str]] = []
+    models = data.get("model_usage")
+    if isinstance(models, dict):
+        for model in sorted(models, key=lambda k: (k != ASTRA_MODEL, k)):
+            flatten_interesting(models[model], f"model_usage.{model}", rows, limit)
+    for key in ("rate_limit_upsell", "additional_rate_limits"):
+        if key in data:
+            flatten_interesting(data[key], key, rows, limit)
+    seen = {path for path, _ in rows}
+    for path, value in flatten_interesting(data, limit=limit):
+        if len(rows) >= limit:
+            break
+        if path not in seen:
+            rows.append((path, value))
+            seen.add(path)
+    return rows
 
 
 def flatten_interesting(
@@ -1778,13 +2081,15 @@ def flatten_interesting(
         for i, value in enumerate(obj[:10]):
             if isinstance(value, (dict, list)):
                 flatten_interesting(value, f"{prefix}[{i}]", rows, limit)
+            elif INTERESTING_ONLINE_KEY_RE.search(prefix) and len(rows) < limit:
+                rows.append((f"{prefix}[{i}]", scalar_preview(value)))
     return rows
 
 
 def scalar_preview(value: Any) -> str:
     if isinstance(value, (dict, list)):
         return f"{type(value).__name__}[{len(value)}]"
-    text = str(value)
+    text = display_text(value)
     return truncate_display(text, 80)
 
 
@@ -1792,7 +2097,7 @@ def online_hints(data: dict[str, Any]) -> list[str]:
     hints: list[str] = []
     for name, item in data.get("endpoints", {}).items():
         if not item.get("ok"):
-            hints.append(f"{name} failed or is unavailable: {item.get('error')}")
+            hints.append(f"{endpoint_label(name)}: {online_problem(item)}")
     return hints
 
 
@@ -1803,22 +2108,6 @@ def get_nested(obj: Any, *keys: str) -> Any:
             return None
         cur = cur.get(key)
     return cur
-
-
-def interpret_limit_window(prefix: str, window: Any) -> list[list[str]]:
-    if not isinstance(window, dict):
-        return []
-    rows: list[list[str]] = []
-    used = window.get("used_percent")
-    reset_after = window.get("reset_after_seconds")
-    reset_at = window.get("reset_at")
-    if used is not None:
-        rows.append([f"{prefix} used", f"{used}%"])
-    if reset_after is not None:
-        rows.append([f"{prefix} resets in", fmt_duration_seconds(reset_after)])
-    if reset_at is not None:
-        rows.append([f"{prefix} resets at", fmt_epoch_local(reset_at)])
-    return rows
 
 
 def interpreted_online_summary(data: dict[str, Any]) -> list[list[str]]:
@@ -1851,22 +2140,18 @@ def interpreted_online_summary(data: dict[str, Any]) -> list[list[str]]:
     rows: list[list[str]] = []
     if isinstance(usage, dict):
         rows.append(["Plan", scalar_preview(usage.get("plan_type") or "—")])
-        rate_limit = usage.get("rate_limit")
-        if isinstance(rate_limit, dict):
-            rows.append(["Primary limit allowed", str(rate_limit.get("allowed", "—"))])
-            rows.append(
-                ["Primary limit reached", str(rate_limit.get("limit_reached", "—"))]
-            )
-            rows.extend(
-                interpret_limit_window(
-                    "Primary window", rate_limit.get("primary_window")
-                )
-            )
-            rows.extend(
-                interpret_limit_window(
-                    "Weekly window", rate_limit.get("secondary_window")
-                )
-            )
+        status = interpret_usage_status(usage_item)
+        for quota in status["quotas"]:
+            limit = quota["rate_limit"]
+            for key, fallback in (
+                ("primary_window", "Primary window"),
+                ("secondary_window", "Secondary window"),
+            ):
+                if isinstance(limit.get(key), dict):
+                    window = reported_window(limit[key], fallback)
+                    rows.append(
+                        [f"{quota['name']} {window['period']} used", window["used"]]
+                    )
         credits = usage.get("credits")
         if isinstance(credits, dict):
             rows.append(
@@ -1879,31 +2164,6 @@ def interpreted_online_summary(data: dict[str, Any]) -> list[list[str]]:
             )
             rows.append(["Has credits", str(credits.get("has_credits", "—"))])
             rows.append(["Unlimited credits", str(credits.get("unlimited", "—"))])
-        add = usage.get("additional_rate_limits")
-        if isinstance(add, list) and add:
-            for index, item in enumerate(add, start=1):
-                if not isinstance(item, dict):
-                    continue
-                name = (
-                    item.get("limit_name")
-                    or item.get("metered_feature")
-                    or f"Additional limit {index}"
-                )
-                limit = item.get("rate_limit")
-                if isinstance(limit, dict):
-                    rows.append(
-                        [f"{name} reached", str(limit.get("limit_reached", "—"))]
-                    )
-                    rows.extend(
-                        interpret_limit_window(
-                            f"{name} primary", limit.get("primary_window")
-                        )
-                    )
-                    rows.extend(
-                        interpret_limit_window(
-                            f"{name} weekly", limit.get("secondary_window")
-                        )
-                    )
     if isinstance(profile, dict):
         stats = profile.get("stats") if isinstance(profile.get("stats"), dict) else {}
         rows.append(["Lifetime tokens", fmt_int(stats.get("lifetime_tokens"))])
@@ -1945,7 +2205,7 @@ def print_interpreted_online_summary(data: dict[str, Any]) -> None:
     explain(
         "This is the plain-English view of the online usage response: plan, current rate-limit pressure, reset times, credit status, and lifetime usage where available."
     )
-    print_counter_table("Interpreted online summary", ["Metric", "Value"], rows)
+    print_usage_table("Interpreted online summary", ["Metric", "Value"], rows)
 
 
 ONLINE_ENDPOINT_LABELS = {
@@ -1993,20 +2253,7 @@ def endpoint_overview_rows(
 def bool_text(value: Any) -> str:
     if isinstance(value, bool):
         return "yes" if value else "no"
-    return scalar_preview(value)
-
-
-def window_row(label: str, window: Any) -> list[str]:
-    if not isinstance(window, dict):
-        return [label, "—", "—", "—"]
-    return [
-        label,
-        f"{window.get('used_percent')}%"
-        if window.get("used_percent") is not None
-        else "—",
-        fmt_duration_seconds(window.get("reset_after_seconds")),
-        fmt_epoch_local(window.get("reset_at")),
-    ]
+    return "—"
 
 
 def print_rate_limit_status_tables(
@@ -2036,67 +2283,58 @@ def print_rate_limit_status_tables(
             bool_text(credits.get("overage_limit_reached") if credits else None),
         ],
     ]
-    print_counter_table("Rate limit status details", ["Metric", "Value"], status_rows)
+    print_usage_table("Rate limit status details", ["Metric", "Value"], status_rows)
 
-    window_rows = [
-        window_row("Primary window", rate_limit.get("primary_window")),
-        window_row("Weekly window", rate_limit.get("secondary_window")),
-    ]
-    print_counter_table(
-        "Rate-limit windows", ["Window", "Used", "Resets in", "Resets at"], window_rows
-    )
-
-    additional = data_obj.get("additional_rate_limits")
-    add_rows: list[list[str]] = []
-    if isinstance(additional, list):
-        for index, entry in enumerate(additional[:top], start=1):
-            if not isinstance(entry, dict):
+    status = interpret_usage_status(item)
+    print_model_availability(status, top)
+    window_rows: list[list[str]] = []
+    quota_status_rows: list[list[str]] = []
+    # Keep the main quota and apply --top to additional quotas.
+    quotas = status["quotas"]
+    main_count = 1 if isinstance(data_obj.get("rate_limit"), dict) else 0
+    for quota in quotas[: top + main_count]:
+        limit = quota["rate_limit"]
+        quota_status_rows.append(
+            [
+                quota["name"],
+                bool_text(limit.get("allowed")),
+                bool_text(limit.get("limit_reached")),
+                display_text(quota["normal_model_slug"] or "—"),
+            ]
+        )
+        for key, fallback in (
+            ("primary_window", "Primary window"),
+            ("secondary_window", "Secondary window"),
+        ):
+            if not isinstance(limit.get(key), dict):
                 continue
-            limit = (
-                entry.get("rate_limit")
-                if isinstance(entry.get("rate_limit"), dict)
-                else {}
-            )
-            primary = (
-                limit.get("primary_window")
-                if isinstance(limit.get("primary_window"), dict)
-                else {}
-            )
-            weekly = (
-                limit.get("secondary_window")
-                if isinstance(limit.get("secondary_window"), dict)
-                else {}
-            )
-            add_rows.append(
+            window = reported_window(limit[key], fallback)
+            reset = window["resets_at"]
+            if reset == "—":
+                reset = window["resets_in"]
+                if reset not in {"—", "expired"}:
+                    reset = "in " + reset
+            window_rows.append(
                 [
-                    str(
-                        entry.get("limit_name")
-                        or entry.get("metered_feature")
-                        or f"Additional limit {index}"
-                    ),
-                    bool_text(limit.get("limit_reached")),
-                    f"{primary.get('used_percent')}%"
-                    if primary.get("used_percent") is not None
-                    else "—",
-                    fmt_duration_seconds(primary.get("reset_after_seconds")),
-                    f"{weekly.get('used_percent')}%"
-                    if weekly.get("used_percent") is not None
-                    else "—",
-                    fmt_duration_seconds(weekly.get("reset_after_seconds")),
+                    quota["name"],
+                    window["period"],
+                    window["used"],
+                    window["remaining"],
+                    reset,
                 ]
             )
-    print_counter_table(
-        "Additional rate limits",
-        [
-            "Name",
-            "Reached",
-            "Primary used",
-            "Primary resets in",
-            "Weekly used",
-            "Weekly resets in",
-        ],
-        add_rows,
+    print_usage_table(
+        "Quota status",
+        ["Quota", "Allowed", "Limit reached", "Reserve model"],
+        quota_status_rows,
     )
+    print_usage_table(
+        "Rate-limit windows",
+        ["Quota", "Period", "Used", "Remaining", "Reset"],
+        window_rows,
+    )
+    if len(quotas) > top + main_count:
+        print("More quotas reported; increase --top to see them.")
 
 
 def top_name_value(values: Any) -> tuple[str, Any]:
@@ -2316,7 +2554,9 @@ def print_profile_tables(
 def print_generic_endpoint_table(
     name: str, item: dict[str, Any], data_obj: Any, top: int
 ) -> None:
-    rows = [[path, value] for path, value in flatten_interesting(data_obj, limit=top)]
+    rows = [
+        [path, value] for path, value in priority_online_fields(data_obj, limit=top)
+    ]
     print_counter_table(f"{endpoint_label(name)} fields", ["Field", "Value"], rows)
 
 
@@ -2325,15 +2565,13 @@ def print_online_endpoint(name: str, item: dict[str, Any], top: int) -> None:
     print(colour(title, "bold"))
     print("-" * min(display_width(title), 80))
     explain(endpoint_explanation(name))
-    if not item.get("ok"):
-        print_counter_table(
-            "Endpoint status",
-            ["Metric", "Value"],
-            [
-                ["Status", "error"],
-                ["Error", json.dumps(item.get("error"), ensure_ascii=False)],
-            ],
-        )
+    if not item.get("ok") or (
+        name == "rate_limit_status" and not isinstance(item.get("data"), dict)
+    ):
+        if name == "rate_limit_status":
+            print_model_availability(interpret_usage_status(item), top)
+        else:
+            explain(online_problem(item) or "Usage data is currently unavailable.")
         return
     data_obj = item.get("data")
     if name == "rate_limit_status" and isinstance(data_obj, dict):
@@ -2369,7 +2607,9 @@ def print_technical_endpoint_details(name: str, item: dict[str, Any], top: int) 
         ["Metric", "Value"],
         endpoint_overview_rows(name, item, data_obj),
     )
-    rows = [[path, value] for path, value in flatten_interesting(data_obj, limit=top)]
+    rows = [
+        [path, value] for path, value in priority_online_fields(data_obj, limit=top)
+    ]
     print_counter_table("Filtered raw fields", ["Field", "Value"], rows)
 
 
@@ -2387,8 +2627,8 @@ def print_online_technical_details(data: dict[str, Any], top: int) -> None:
 def collect_quick_summary() -> dict[str, Any]:
     return {
         "retrieved_at_local": local_now_text(),
-        "reset_credits": collect_resets(),
-        "online_usage": collect_online_usage(),
+        "reset_credits": collect_resets(allow_missing_auth=True),
+        "online_usage": collect_online_usage(allow_missing_auth=True),
     }
 
 
@@ -2429,17 +2669,28 @@ def quick_summary_lines(summary: dict[str, Any]) -> list[str]:
     )
     if isinstance(usage, dict):
         lines.append(f"Plan: {usage.get('plan_type', '—')}")
-        primary = get_nested(usage, "rate_limit", "primary_window", "used_percent")
-        weekly = get_nested(usage, "rate_limit", "secondary_window", "used_percent")
-        primary_reset = get_nested(
-            usage, "rate_limit", "primary_window", "reset_after_seconds"
+        for key, fallback in (
+            ("primary_window", "Primary window"),
+            ("secondary_window", "Secondary window"),
+        ):
+            raw_window = get_nested(usage, "rate_limit", key)
+            if isinstance(raw_window, dict):
+                window = reported_window(raw_window, fallback)
+                lines.append(f"{window['period']} limit used: {window['used']}")
+                if window["resets_at"] != "—":
+                    lines.append(f"Resets at: {window['resets_at']}")
+                elif window["resets_in"] != "—":
+                    lines.append(f"Resets in: {window['resets_in']} (at last check)")
+    status = interpret_usage_status(usage_item)
+    lines.append(f"GPT-6 Astra: {status['models'][0]['status']}")
+    if status["problem"]:
+        lines.append("Online status unavailable — details: option 4")
+    if status["additional_count"]:
+        lines.append(
+            f"Additional limits: {status['additional_count']} — details: option 4"
         )
-        if primary is not None:
-            lines.append(f"Primary limit used: {primary}%")
-        if weekly is not None:
-            lines.append(f"Weekly limit used: {weekly}%")
-        if primary_reset is not None:
-            lines.append(f"Primary resets in: {fmt_duration_seconds(primary_reset)}")
+    checked = summary.get("retrieved_at_local") if isinstance(summary, dict) else None
+    lines.append(f"Last checked: {display_text(checked or 'Not checked')}")
     profile_item = endpoints.get("profile", {}) if isinstance(endpoints, dict) else {}
     profile = (
         profile_item.get("data")
@@ -2498,7 +2749,9 @@ def print_online_usage(data: dict[str, Any], top: int = 30) -> None:
 
 def cmd_online_usage(args: argparse.Namespace) -> None:
     set_colour_mode(getattr(args, "colour", None))
-    data = collect_online_usage()
+    data = collect_online_usage(
+        allow_missing_auth=getattr(args, "allow_missing_auth", False)
+    )
     if args.json:
         print_json(data)
     else:
@@ -2947,12 +3200,12 @@ def cmd_api_usage(args: argparse.Namespace) -> None:
         print_api_usage(data, top=args.top)
 
 
-def collect_all(top_n: int) -> dict[str, Any]:
+def collect_all(top_n: int, allow_missing_auth: bool = False) -> dict[str, Any]:
     return {
         "retrieved_at_local": local_now_text(),
-        "reset_credits": collect_resets(),
+        "reset_credits": collect_resets(allow_missing_auth=allow_missing_auth),
         "local_usage": collect_local_usage(CODEX_HOME, top_n=top_n),
-        "online_usage": collect_online_usage(),
+        "online_usage": collect_online_usage(allow_missing_auth=allow_missing_auth),
     }
 
 
@@ -2966,7 +3219,9 @@ def print_all(data: dict[str, Any], top: int, days: int, warn_days: int) -> None
 
 def cmd_all(args: argparse.Namespace) -> None:
     set_colour_mode(getattr(args, "colour", None))
-    data = collect_all(args.top)
+    data = collect_all(
+        args.top, allow_missing_auth=getattr(args, "allow_missing_auth", False)
+    )
     if args.json:
         limit_local_usage_days(data.get("local_usage"), args.days)
         print_json(data)
@@ -3058,7 +3313,7 @@ def rows_for_csv(report: str, data: Any, top: int = 200) -> list[dict[str, Any]]
                 }
             )
             if item.get("ok"):
-                for path, value in flatten_interesting(item.get("data"), limit=top):
+                for path, value in priority_online_fields(item.get("data"), limit=top):
                     rows.append(
                         {
                             "section": "online_field",
@@ -3182,12 +3437,14 @@ def centre_display(value: str, width: int) -> str:
 
 
 def menu_box(title: str, lines: list[str], width: int | None = None) -> None:
-    width = width or menu_box_width(title, lines)
+    width = min(width or menu_box_width(title, lines), max(8, terminal_width() - 2))
     print("┌" + "─" * width + "┐")
-    print("│" + centre_display(title, width) + "│")
+    for title_line in wrap_display(title, width):
+        print("│" + centre_display(title_line, width) + "│")
     print("├" + "─" * width + "┤")
     for line in lines:
-        print("│  " + pad_display(line, width - 2) + "│")
+        for wrapped in wrap_display(line, width - 2) or [""]:
+            print("│  " + pad_display(wrapped, width - 2) + "│")
     print("└" + "─" * width + "┘")
 
 
@@ -3261,15 +3518,13 @@ def cmd_menu(args: argparse.Namespace) -> None:
         if quick_summary is None and quick_summary_error is None:
             try:
                 quick_summary = collect_quick_summary()
-            except Exception as exc:
-                quick_summary_error = (
-                    f"Quick summary unavailable: {type(exc).__name__}: {exc}"
-                )
+            except CodexAuthError:
+                quick_summary_error = AUTH_HELP
         menu_lines = [
             "1) Show everything (resets + local + online)",
             "2) Show reset credits only",
             "3) Show local usage only (no network calls)",
-            "4) Show online usage/profile (GET only)",
+            "4) Show online usage, models and profile",
             "5) Show OpenAI API usage/costs (Admin key)",
             "6) Export report",
             f"7) Settings (top={top}, days={days}, warn_days={warn_days})",
@@ -3279,7 +3534,10 @@ def cmd_menu(args: argparse.Namespace) -> None:
         quick_lines = (
             quick_summary_lines(quick_summary)
             if quick_summary is not None
-            else [quick_summary_error or "Quick summary unavailable"]
+            else [
+                "GPT-6 Astra: Status unavailable",
+                quick_summary_error or "Quick summary unavailable",
+            ]
         )
         box_width = max(
             menu_box_width("Quick Summary", quick_lines),
@@ -3294,7 +3552,12 @@ def cmd_menu(args: argparse.Namespace) -> None:
             def action() -> None:
                 cmd_all(
                     argparse.Namespace(
-                        json=False, top=top, days=days, warn_days=warn_days, colour=None
+                        json=False,
+                        top=top,
+                        days=days,
+                        warn_days=warn_days,
+                        colour=getattr(args, "colour", None),
+                        allow_missing_auth=True,
                     )
                 )
 
@@ -3306,7 +3569,12 @@ def cmd_menu(args: argparse.Namespace) -> None:
 
             def action() -> None:
                 cmd_resets(
-                    argparse.Namespace(json=False, warn_days=warn_days, colour=None)
+                    argparse.Namespace(
+                        json=False,
+                        warn_days=warn_days,
+                        colour=getattr(args, "colour", None),
+                        allow_missing_auth=True,
+                    )
                 )
 
             menu_clear()
@@ -3317,7 +3585,12 @@ def cmd_menu(args: argparse.Namespace) -> None:
 
             def action() -> None:
                 cmd_local_usage(
-                    argparse.Namespace(json=False, top=top, days=days, colour=None)
+                    argparse.Namespace(
+                        json=False,
+                        top=top,
+                        days=days,
+                        colour=getattr(args, "colour", None),
+                    )
                 )
 
             menu_clear()
@@ -3327,7 +3600,14 @@ def cmd_menu(args: argparse.Namespace) -> None:
         elif choice in {"4", "o", "online", "online-usage"}:
 
             def action() -> None:
-                cmd_online_usage(argparse.Namespace(json=False, top=top, colour=None))
+                cmd_online_usage(
+                    argparse.Namespace(
+                        json=False,
+                        top=top,
+                        colour=getattr(args, "colour", None),
+                        allow_missing_auth=True,
+                    )
+                )
 
             menu_clear()
             action()
@@ -3345,7 +3625,7 @@ def cmd_menu(args: argparse.Namespace) -> None:
                         limit=None,
                         group_by=[],
                         no_costs=False,
-                        colour=None,
+                        colour=getattr(args, "colour", None),
                     )
                 )
 
@@ -3372,8 +3652,15 @@ def cmd_menu(args: argparse.Namespace) -> None:
                 quick_summary = None
                 quick_summary_error = None
                 continue
-            path = export_report(report, fmt, top, days, warn_days)
-            print(f"Exported to: {path}")
+            try:
+                path = export_report(report, fmt, top, days, warn_days)
+            except CodexAuthError as exc:
+                message = str(exc)
+                explain(message)
+                if after_report(lambda: explain(message)) == "quit":
+                    return
+            else:
+                print(f"Exported to: {path}")
             quick_summary = None
             quick_summary_error = None
             continue
@@ -3715,7 +4002,10 @@ def main(argv: list[str] | None = None) -> None:
             "menu" if sys.stdin.isatty() and sys.stdout.isatty() else "all"
         )
         args = parser.parse_args([default_command] + (argv or []))
-    args.func(args)
+    try:
+        args.func(args)
+    except CodexAuthError as exc:
+        die(str(exc))
 
 
 if __name__ == "__main__":

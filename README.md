@@ -1,6 +1,6 @@
 # Codex Usage
 
-Codex Usage is a local command-line tool for people who want a clear view of their Codex reset credits, rate-limit windows, local usage metadata, local setup health, one-file session metadata, read-only online usage/profile data and optional OpenAI API organisation usage.
+Codex Usage is a local command-line tool for people who want a clear view of their Codex reset credits, model availability, rate-limit windows, local usage metadata, local setup health, one-file session metadata, read-only online usage/profile data and optional OpenAI API organisation usage.
 
 The project is intentionally small: one Python file, no package install and no third-party Python dependencies. The core Codex reports do not need an OpenAI API key. The optional `api-usage` report uses `OPENAI_ADMIN_KEY` when you choose that report.
 
@@ -23,6 +23,7 @@ The source layout is deliberately small:
 ```text
 .gitattributes
 codex_usage.py
+test_codex_usage.py
 img/
 LICENCE
 README.md
@@ -93,7 +94,7 @@ The menu starts with a quick summary, then offers the report choices and setting
 1) Show everything (resets + local + online)
 2) Show reset credits only
 3) Show local usage only (no network calls)
-4) Show online usage/profile (GET only)
+4) Show online usage, models and profile
 5) Show OpenAI API usage/costs (Admin key)
 6) Export report
 7) Settings (top=10, days=30, warn_days=7)
@@ -102,6 +103,20 @@ q) Quit
 ```
 
 Reports are written for normal reading first. Each major section starts with a short explanation, then shows the main values in labelled tables. Endpoint paths, response shapes and filtered raw fields are collected under `Technical details` near the bottom, so they are available when you need to verify where a value came from without dominating the main report.
+
+The quick summary always includes GPT-6 Astra, the number of additional limits when reported, and the last check time. It is a saved snapshot, not a continuously updated status. Choose option 8 to refresh it; an unsuccessful refresh shows unavailable status instead of retaining old success values. Option 4 shows model availability, individual quota windows and profile details. It remains selectable without an Astra status or a valid Codex login, and local reports remain accessible.
+
+### Model Availability And Quotas
+
+`Available` means OpenAI explicitly reports the model as available. `Unavailable` means it explicitly reports non-availability or a model block. `Status unavailable` means status data was absent, could not be interpreted or could not be fetched; it does not establish whether you have model access. `Status unclear` identifies conflicting availability and blocked-model signals. Refresh the report or check the model picker in Codex when status is unclear.
+
+Astra appears first, followed by other models reported by the backend. `--top` limits model and additional-quota detail rows; Astra remains visible. Long values and narrow terminals use wrapped key–value records instead of truncated tables. All statuses remain readable without colour.
+
+Quota periods come from the returned window duration, so a primary window can be weekly. If the duration is absent, the report uses `Primary window` or `Secondary window`. Remaining percentages are calculated only from valid consumption percentages for that same window. Unknown values appear as `—`, not zero or unlimited usage.
+
+OpenAI does not report an exact remaining message count for Astra through the fields interpreted by this tool. Availability and quota percentages must not be read as a message count. Credit-based message estimates are not an Astra allowance.
+
+The report shows alternative models only when the backend explicitly names a blocked model and alternatives. It does not switch models or confirm that a switch has occurred in Codex. A reserve quota’s model is shown separately and is not automatically an Astra alternative. Fields such as `available_at` and `credits_would_enable` remain under `Technical details`; the report does not infer a countdown or recommend buying credits from them.
 
 You can also call each report directly. Every command supports `-h` and `--help`, and subcommands have their own help:
 
@@ -227,7 +242,7 @@ For automation, print machine-readable JSON instead of prose and tables:
 | `./codex_usage.py local-usage` | Shows local Codex metadata and counters only. | No |
 | `./codex_usage.py doctor` | Checks local setup, report readiness and environment flags without printing secrets. | No |
 | `./codex_usage.py inspect-log FILE.jsonl` | Shows summary metadata from one local session JSONL file without printing prompts, outputs, commands, diffs or raw JSON. | No |
-| `./codex_usage.py online-usage` | Shows read-only online usage/profile data. | Yes |
+| `./codex_usage.py online-usage` | Shows model availability, quotas and read-only online usage/profile data. | Yes |
 | `./codex_usage.py api-usage` | Shows optional OpenAI API organisation usage and costs using `OPENAI_ADMIN_KEY`. | Yes |
 | `./codex_usage.py export` | Writes a report beside the script. | Depends on `--report` |
 
@@ -295,6 +310,8 @@ codex_api-usage_report_2026-06-20_114005.csv
 
 The script never removes exported reports. If you export inside a Git checkout, check `git status` before committing and keep generated `codex_*_report_*` files out of the source release.
 
+TXT exports use the same model status and quota explanations as the online report. JSON retains the existing endpoint structure and redacted backend field paths. CSV keeps the `online_field` format and prioritises model availability, alternative-model and additional-limit fields before general details within its row limit; a field path is not repeated for the same endpoint. Technical field samples are bounded, so use JSON when you need the complete redacted response.
+
 ## Privacy And Authentication
 
 Codex Usage reuses your existing Codex login file:
@@ -331,6 +348,8 @@ Local usage, setup checks and JSONL inspection make no network calls:
 
 Reset and online usage modes call undocumented ChatGPT/Codex backend endpoints with read-only `GET` requests. The script uses them for reset credits, rate-limit and usage summaries, daily token breakdowns, credit events and profile metadata. These endpoints may change without notice. Treat their output as operational information that helps you understand the current account state visible to those endpoints, not as an official billing source.
 
+Model availability uses the existing usage response; there are no extra requests per model, automatic retries, model requests or local App Server processes.
+
 `api-usage` calls documented OpenAI Admin API `GET` endpoints for organisation completions usage and costs. It requires `OPENAI_ADMIN_KEY` and suitable Admin API permissions. Missing keys, insufficient permissions, rate limits, timeouts, network errors and invalid JSON are reported in the `api-usage` output without changing the behaviour of the keyless Codex reports.
 
 ## Accuracy
@@ -366,6 +385,10 @@ If a report cannot find local Codex state, run the setup check:
 The setup check is local-only. It reports whether the Codex home directory, auth file shape, session files and SQLite thread table are visible to the script.
 
 If the script says `<Codex home>/auth.json` is missing or malformed, sign in to Codex first, then run the script again. Codex Usage reuses that existing login; the core reports do not ask for, store or need an OpenAI API key.
+
+The interactive menu stays open when the login is missing or unreadable. You can refresh after signing in or choose a local report. Direct online commands still exit with code 1 for missing or unreadable local authentication. Missing Astra support alone does not cause a command failure.
+
+Online errors are explained before their technical details. A 401 means the sign-in could not be verified; a 403 means access to usage data was denied, not that Astra access is absent. A 429 limits the status request and does not by itself mean the Astra allowance is exhausted. For connection failures, timeouts or unavailable endpoints, refresh later. Successful endpoint results remain visible when another endpoint fails.
 
 By default, `<Codex home>` is `Path.home() / ".codex"`, so the default auth file remains `~/.codex/auth.json` on macOS/Linux and the equivalent `.codex\auth.json` directory under the user profile on Windows. If your Codex data is stored somewhere else, set `CODEX_HOME` to that directory before running the script.
 
@@ -409,11 +432,14 @@ Keep changes narrow and include the checks that match the touched area. For READ
 
 ```sh
 python3 -m py_compile ./codex_usage.py
+python3 -B -m unittest discover -s . -p test_codex_usage.py
 ruff check ./codex_usage.py
 ruff format --check ./codex_usage.py
 pyflakes ./codex_usage.py
 python3 codex_usage.py --help
 ```
+
+The standard-library tests use synthetic account responses and temporary authentication fixtures. They make no live API requests and do not read your Codex account or local session data. A passing synthetic unavailable-state test verifies this tool’s handling, not an undocumented backend guarantee.
 
 Do not include access tokens, `<Codex home>/auth.json`, exported reports, raw backend responses, local transcripts, private prompts, private paths or account data in issues, commits, fixtures or screenshots.
 
